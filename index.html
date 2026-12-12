@@ -1731,7 +1731,7 @@ function TT_TPL(id, src, intro, orig, o = {}) {
       mi: s => { const { vars, gs } = ckLabelled(s); const giv = s.given || []; const ask = gs.filter(g => !giv.includes(g.lab));
         return { work: [ttHTML(vars, gs.map(g => ({ h: g.lab, f: e => dEval(g, e) })), dRows(vars))], ans: ask.map(g => `${g.lab}: ${dRows(vars).map(e => dEval(g, e)).join('')}`).join(' · '), hideAns: true,
           guide: ['1 mark per correct complete column.', ...ask.map(g => `Column ${g.lab} = ${gateRule(g)}`), 'Allow for follow-through error (FTE) from an earlier column.'] }; },
-      marks: s => dGates(s.c).length }],
+      marks: s => dGates(s.c).length - (s.given || []).length }],   // 1 mark for each column the student completes
   });
 }
 // 2) complete missing outputs in a partly-completed truth table (older papers)
@@ -1913,7 +1913,7 @@ const PAPER_AREAS = [
   { k: 'energy', name: 'Energy & efficiency', calc: ['energy'], th: ['Energy & Efficiency'] },
   { k: 'roles', name: 'Engineering roles', calc: [], th: ['Engineering Roles'] },
   { k: 'drives', name: 'Drive systems', calc: ['drives'], th: ['Drive Systems'] },
-  { k: 'pneu', name: 'Pneumatics', calc: ['pneumatics'], th: ['Pneumatics'] },
+  { k: 'pneu', name: 'Pneumatics', calc: ['pneumatics'], th: ['Pneumatics'], wq: ['w-pneu'] },
   { k: 'struct', name: 'Structures & forces', calc: ['structures'], th: ['Structures & Forces'] },
   { k: 'mat', name: 'Materials', calc: ['materials'], th: ['Materials'] },
 ];
@@ -1934,8 +1934,8 @@ function codeMake(o, seed) {
     const w = WSHEETS.findIndex(x => x.id === o.id);
     bitsPut(b, 2, 2); bitsPut(b, w & 15, 4); bitsPut(b, setBits(o.lv, [0, 1, 2, 3, 4, 5, 6, 7]), 8); bitsPut(b, o.size, 2); bitsPut(b, w >> 4, 2); bitsPut(b, 0, 17);
   } else {
-    bitsPut(b, o.kind === 'hw' ? 1 : 0, 2); bitsPut(b, o.marks, 7);
-    ['calc', 'theory', 'cOnly', 'mix', 'srcPP', 'srcWS'].forEach(k => bitsPut(b, o[k] ? 1 : 0, 1));
+    const hw = o.kind === 'hw'; bitsPut(b, hw ? 1 : 0, 2); bitsPut(b, o.marks + (hw && o.written ? 64 : 0), 7);
+    ['calc', 'theory', 'cOnly', 'mix', 'srcPP', 'srcWS'].forEach(k => bitsPut(b, (k === 'srcWS' && !hw ? o.written : o[k]) ? 1 : 0, 1));
     bitsPut(b, setBits(o.areas, PAPER_AREAS.map(a => a.k)), 9); bitsPut(b, setBits(o.wsOff, WSHEETS.map(w => w.id)), 8); bitsPut(b, setBits(o.wsLv, ['C', 'B', 'A']), 3);
   }
   const m = codeMask(seed, 38), sb = []; bitsPut(sb, seed, 16); const all = sb.concat(b.map((x, i) => x ^ m[i]));
@@ -1963,6 +1963,7 @@ function codeRead(txt) {
   } else {
     o = { kind, marks: bitsGet(b, st, 7) };
     ['calc', 'theory', 'cOnly', 'mix', 'srcPP', 'srcWS'].forEach(k => o[k] = !!bitsGet(b, st, 1));
+    if (kind === 'hw') { o.written = o.marks >= 64; o.marks &= 63; } else { o.written = o.srcWS; o.srcWS = false; }
     o.areas = bitsSet(bitsGet(b, st, 9), PAPER_AREAS.map(a => a.k)); o.wsOff = bitsSet(bitsGet(b, st, 8), WSHEETS.map(w => w.id)); o.wsLv = bitsSet(bitsGet(b, st, 3), ['C', 'B', 'A']);
     if (!o.marks || !o.areas.size) return { err: 'That code is not valid — check it for typing mistakes.' };
   }
@@ -2021,7 +2022,7 @@ const ppIdx = (t, o) => t.parts.map((p, i) => i).filter(i => !o.cOnly || t.parts
 // short recall theory (1 mark) counts as C-type when ordering a paper
 const thC = q => thMarks(q) === 1;
 
-const paper = { srcPP: false, srcWS: false, wsOff: new Set(), wsLv: new Set(), kind: 'test', mTest: 40, mHw: 15, calc: false, theory: false, cOnly: false, mix: true, areas: new Set(), marks: 40, result: null, busy: false, urls: {} };
+const paper = { written: false, srcPP: false, srcWS: false, wsOff: new Set(), wsLv: new Set(), kind: 'test', mTest: 40, mHw: 15, calc: false, theory: false, cOnly: false, mix: true, areas: new Set(), marks: 40, result: null, busy: false, urls: {} };
 
 function thMarks(q) {
   const t = q.q.replace(/<[^>]+>/g, '');
@@ -2038,20 +2039,25 @@ function paperPools(o) {
   return PAPER_AREAS.filter(a => o.areas.has(a.k)).map(a => {
     const calcs = !o.calc ? [] : TPL.filter(t => a.calc.includes(tplTopic(t)) && (!o.cOnly || hasC(t)));
     const th = !o.theory ? [] : a.th.flatMap(k => (questions[k] || []).filter(q => !o.cOnly || thC(q)));
-    return { area: a, calcs, th };
+    const wqs = !o.written || !a.wq ? [] : WQ.filter(q => a.wq.includes(q.topic) && (!o.cOnly || q.parts[0].m <= 2));
+    return { area: a, calcs, th, wqs };
   });
 }
 function paperAvailable(o) {
-  return paperPools(o).reduce((s, p) => s + p.calcs.reduce((x, t) => x + ppIdx(t, o).reduce((y, i) => y + t.parts[i].m, 0), 0) + p.th.reduce((x, q) => x + thMarks(q), 0), 0);
+  return paperPools(o).reduce((s, p) => s + p.calcs.reduce((x, t) => x + ppIdx(t, o).reduce((y, i) => y + t.parts[i].m, 0), 0) + p.th.reduce((x, q) => x + thMarks(q), 0) + p.wqs.reduce((x, q) => x + wqIdx(q, o).reduce((y, i) => y + q.parts[i].m, 0), 0), 0);
 }
+// parts of a past-paper written question that can be used (Level C only: the short parts)
+const wqIdx = (q, o) => q.parts.map((p, i) => i).filter(i => !o.cOnly || q.parts[i].m <= 2);
 // 0 = all C-type, 1 = starts with C-type parts, 2 = other
-const cRank = x => x.type === 'th' ? (thC(x.q) ? 0 : 2) : x.idx.every(i => x.t.parts[i].levelC) ? 0 : x.t.parts[x.idx[0]].levelC ? 1 : 2;
+const cRank = x => x.type === 'wq' ? (x.wp.every(p => p.m <= 2) ? 0 : x.wp[0].m <= 2 ? 1 : 2) : x.type === 'th' ? (thC(x.q) ? 0 : 2) : x.idx.every(i => x.t.parts[i].levelC) ? 0 : x.t.parts[x.idx[0]].levelC ? 1 : 2;
 
 function buildPaper(o) {
-  const pools = paperPools(o).map(p => ({ area: p.area, calcs: ppShuffle(p.calcs), th: ppShuffle(p.th) }));
-  const hasCalc = pools.some(p => p.calcs.length), hasTh = pools.some(p => p.th.length);
-  let thTarget = !hasTh ? 0 : !hasCalc ? o.marks : Math.max(2, Math.round(o.marks * 0.3));
-  let calcRem = o.marks - thTarget;
+  const pools = paperPools(o).map(p => ({ area: p.area, calcs: ppShuffle(p.calcs), th: ppShuffle(p.th), wqs: ppShuffle(p.wqs) }));
+  const hasCalc = pools.some(p => p.calcs.length), hasTh = pools.some(p => p.th.length), hasWq = pools.some(p => p.wqs.length);
+  // written questions (pneumatic circuits): about a third of the marks, or all of them if nothing else is chosen
+  const wqTarget = !hasWq ? 0 : !hasCalc && !hasTh ? o.marks : Math.max(3, Math.round(o.marks * (hasCalc && hasTh ? 0.3 : 0.45)));
+  let thTarget = !hasTh ? 0 : !hasCalc ? o.marks - wqTarget : Math.max(2, Math.round((o.marks - wqTarget) * 0.3));
+  let calcRem = o.marks - thTarget - wqTarget;
   const picked = [], used = new Set(), qUsed = new Set(o.qUsed || []);
   // calculation units: generate new values once, then work out marks per part
   const unit = t => {
@@ -2091,8 +2097,27 @@ function buildPaper(o) {
     }
     return rem;
   };
-  if (hasCalc) { calcRem = fillCalc(calcRem, false); calcRem = fillCalc(calcRem, true); }
-  let rem = fillTh(thTarget + calcRem);
+  const fillWq = rem => {
+    let progress = true;
+    while (rem > 0 && progress) {
+      progress = false;
+      for (const p of ppShuffle(pools)) {
+        if (rem <= 0) break;
+        for (const q of p.wqs) {
+          const k0 = q.src.slice(0, 9); if (used.has(q.id) || used.has(k0)) continue;
+          const idx = wqIdx(q, o); let k = idx.length, sum = idx.reduce((a, i) => a + q.parts[i].m, 0);
+          while (k > 0 && sum > rem) { k--; sum -= q.parts[idx[k]].m; }
+          if (!k) continue;
+          picked.push({ type: 'wq', area: p.area, q, idx: idx.slice(0, k), wp: idx.slice(0, k).map(i => q.parts[i]) }); used.add(q.id); used.add(k0); rem -= sum; progress = true; break;
+        }
+      }
+    }
+    return rem;
+  };
+  let wqRem = hasWq ? fillWq(wqTarget) : 0;
+  if (hasCalc) { calcRem = fillCalc(calcRem + wqRem, false); calcRem = fillCalc(calcRem, true); wqRem = 0; }
+  let rem = fillTh(thTarget + calcRem + wqRem);
+  if (rem > 0 && hasWq) rem = fillWq(rem);
   if (rem > 0 && hasCalc) rem = fillCalc(rem, true);
   const byC = arr => ppShuffle(arr).sort((a, b) => cRank(a) - cRank(b));   // stable sort keeps the random order within each rank
   const qs = [];
@@ -2102,7 +2127,7 @@ function buildPaper(o) {
     for (const a of PAPER_AREAS) {
       const th = byC(picked.filter(x => x.area === a && x.type === 'th')), cTh = th.filter(x => cRank(x) === 0), oTh = th.filter(x => cRank(x) !== 0);
       for (const grp of [cTh, oTh]) for (let i = 0; i < grp.length; i += 3) { const items = grp.slice(i, i + 3); units.push({ area: a, type: 'th', items, rank: Math.max(...items.map(cRank)) }); }
-      picked.filter(x => x.area === a && x.type === 'calc').forEach(x => units.push({ area: a, ...x, rank: cRank(x) }));
+      picked.filter(x => x.area === a && (x.type === 'calc' || x.type === 'wq')).forEach(x => units.push({ area: a, ...x, rank: cRank(x) }));
     }
     ppShuffle(units).sort((a, b) => a.rank - b.rank).forEach(u => qs.push(u));
   } else {
@@ -2111,12 +2136,14 @@ function buildPaper(o) {
       const th = byC(picked.filter(x => x.area === a && x.type === 'th'));
       for (let i = 0; i < th.length; i += 4) qs.push({ area: a, type: 'th', items: th.slice(i, i + 4) });
       byC(picked.filter(x => x.area === a && x.type === 'calc')).forEach(x => qs.push({ area: a, type: 'calc', ...x }));
+      byC(picked.filter(x => x.area === a && x.type === 'wq')).forEach(x => qs.push({ area: a, ...x }));
     }
   }
   const L = i => '(' + 'abcdefghijklmnop'[i] + ')';
   qs.forEach((q, i) => {
     q.no = i + 1;
     if (q.type === 'th') { q.parts = q.items.map((x, j) => ({ lab: q.items.length > 1 ? L(j) : '', m: x.m, it: x.q })); }
+    else if (q.type === 'wq') { q.parts = q.wp.map((p, j) => ({ lab: q.wp.length > 1 ? L(j) : '', m: p.m, wp: p })); }
     else { q.parts = q.idx.map((pi, j) => ({ lab: q.idx.length > 1 ? L(j) : '', m: q.mk[j], p: q.t.parts[pi], mi: q.pv.mis[pi] })); }
     q.total = q.parts.reduce((a, p) => a + p.m, 0);
   });
@@ -2152,7 +2179,7 @@ function renderPaper() {
     const r = o.result;
     res = `<div class="pp-card pp-res"><div class="pp-h">${ppTopic(r)} · ${r.opts.hw ? 'Homework' : 'Paper'} <b>${r.ref}</b> · ${r.total} marks · ${r.qs.length} question${r.qs.length > 1 ? 's' : ''}</div>
     ${r.total < r.opts.marks ? `<div class="pp-warn">Only ${r.total} of the ${r.opts.marks} marks requested could be filled with these settings. Select more areas${r.opts.hw ? ', sources, worksheets or levels' : ' or question types'} for a longer ${r.opts.hw ? 'exercise' : 'paper'}.</div>` : ''}
-    <table class="pp-tab"><thead><tr><th>Q</th><th>Area</th><th>Question</th><th>Marks</th></tr></thead><tbody>${r.qs.map(q => `<tr><td>${q.no}</td><td>${q.area.name}</td><td>${q.type === 'th' ? 'Theory — ' + q.items.length + ' short-answer part' + (q.items.length > 1 ? 's' : '') : q.type === 'ws' ? q.w.title + ' — ' + q.sec.head + ` <span class="pp-src">${q.sec.lv} level · worksheet question${q.items.length > 1 ? 's' : ''}, new values</span>` : q.t.title + ' <span class="pp-src">new values · based on QS ' + q.t.src + '</span>'}</td><td>${q.total}</td></tr>`).join('')}</tbody></table>
+    <table class="pp-tab"><thead><tr><th>Q</th><th>Area</th><th>Question</th><th>Marks</th></tr></thead><tbody>${r.qs.map(q => `<tr><td>${q.no}</td><td>${q.area.name}</td><td>${q.type === 'wq' ? q.q.title + ' <span class="pp-src">written question · QS ' + q.q.src + '</span>' : q.type === 'th' ? 'Theory — ' + q.items.length + ' short-answer part' + (q.items.length > 1 ? 's' : '') : q.type === 'ws' ? q.w.title + ' — ' + q.sec.head + ` <span class="pp-src">${q.sec.lv} level · worksheet question${q.items.length > 1 ? 's' : ''}, new values</span>` : q.t.title + ' <span class="pp-src">new values · based on QS ' + q.t.src + '</span>'}</td><td>${q.total}</td></tr>`).join('')}</tbody></table>
     <div class="pp-dl">${o.busy ? `<div class="pp-busy">${o.busy}</div>` : `
       <button class="nav-btn primary" onclick="paperSave('qp')">⬇ ${r.opts.hw ? 'Homework' : 'Question paper'} (PDF)</button>
       <button class="nav-btn primary" onclick="paperSave('mi')">⬇ Marking instructions (PDF)</button>
@@ -2161,10 +2188,10 @@ ${window.claude ? '' : `<button class="nav-btn" onclick="paperOpen('qp')">Open $
   }
   // each card appears once a choice has been made in the card before it
   const need = t => `<div class="pp-note pp-next">${t}</div>`;
-  const srcOK = !hw || o.srcPP || o.srcWS, typeOK = !usePP || o.calc || o.theory, areaOK = avail > 0;
+  const srcOK = !hw || o.srcPP || o.srcWS, typeOK = !usePP || o.calc || o.theory || o.written, areaOK = avail > 0;
   const wsOn = useWS ? tzWsList(o).filter(w => !o.wsOff.has(w.id)) : [], wsOK = !useWS || wsOn.length > 0, lvOK = !useWS || o.wsLv.size > 0;
   const srcCard = hw ? `<div class="pp-card"><div class="pp-h">Questions from</div><div class="pp-row">
-    ${chip(o.srcPP, "paperSrc('srcPP')", 'Past papers', 'QS past-paper calculations and theory')}
+    ${chip(o.srcPP, "paperSrc('srcPP')", 'Past papers', 'QS past-paper calculations, theory and written questions')}
     ${chip(o.srcWS, "paperSrc('srcWS')", 'Worksheets', 'questions from the worksheet sections in each area')}</div>${srcOK ? '' : need('Choose where the questions come from to continue.')}</div>` : '';
   const areaChips = PAPER_AREAS.map(a => {
     const one = { ...o, areas: new Set([a.k]) }, m = usePP ? paperAvailable(one) : 0, nw = useWS ? tzWsList(one).length : 0, ok = m || nw;
@@ -2175,8 +2202,9 @@ ${window.claude ? '' : `<button class="nav-btn" onclick="paperOpen('qp')">Open $
   if (srcOK && usePP) cards.push(`<div class="pp-card"><div class="pp-h">Question types</div><div class="pp-row">
     ${chip(o.calc, "paperSet('calc')", 'Calculations', 'past-paper calculations, new values')}
     ${chip(o.theory, "paperSet('theory')", 'Theory', 'short written answers')}
+    ${chip(o.written, "paperSet('written')", 'Written questions', 'Pneumatics: past-paper circuit questions (describe the operation, complete the piping, time delays)')}
     ${chip(o.cOnly, "paperSet('cOnly')", 'Level C only', '2-mark stand-alone calculations and short recall theory')}
-    ${chip(o.mix, "paperSet('mix')", 'Mixed order', hw ? 'theory and calculations shuffled' : 'theory and calculations shuffled, C-type first')}</div>${typeOK ? '' : need('Choose calculations, theory or both to continue.')}</div>`);
+    ${chip(o.mix, "paperSet('mix')", 'Mixed order', hw ? 'theory and calculations shuffled' : 'theory and calculations shuffled, C-type first')}</div>${typeOK ? '' : need('Choose calculations, theory or written questions to continue.')}</div>`);
   if (srcOK && typeOK) cards.push(`<div class="pp-card"><div class="pp-h">Areas <span class="pp-links"><a onclick="paperAll(1)">Select all</a> · <a onclick="paperAll(0)">Clear</a></span></div>
     <div class="pp-grid">${areaChips}</div>${o.areas.size && (usePP ? ppAv : tzWsList(o).length) ? '' : need('Choose at least one area to continue.')}</div>`);
   const areaPicked = o.areas.size > 0 && (usePP && ppAv > 0 || useWS && tzWsList(o).length > 0);
@@ -2208,7 +2236,7 @@ function codeRebuild() {
     paper.kind = 'ws'; tzWsClear(); tzw.id = o.id; tzw.topic = wsTopicsOf(WSHEETS.find(w => w.id === o.id))[0]; tzw.lv = o.lv; tzw.size = o.size;
     paperRerender(); tzWsMake(r.seed); return;
   }
-  Object.assign(paper, { kind: o.kind, calc: o.calc, theory: o.theory, cOnly: o.cOnly, mix: o.mix, srcPP: o.srcPP, srcWS: o.srcWS, areas: new Set(o.areas), wsOff: new Set(o.wsOff), wsLv: new Set(o.wsLv), marks: o.marks });
+  Object.assign(paper, { kind: o.kind, written: !!o.written, calc: o.calc, theory: o.theory, cOnly: o.cOnly, mix: o.mix, srcPP: o.srcPP, srcWS: o.srcWS, areas: new Set(o.areas), wsOff: new Set(o.wsOff), wsLv: new Set(o.wsLv), marks: o.marks });
   if (o.kind === 'hw') paper.mHw = o.marks; else paper.mTest = o.marks;
   paperMake({ ...o, hw: o.kind === 'hw', seed: r.seed });
 }
@@ -2219,7 +2247,7 @@ function paperSet(k) { paper[k] = !paper[k]; paperRerender(); }
 // the most marks these settings can give without asking for the same quantity twice (best of several tries, remembered)
 const ppCapMemo = new Map();
 function paperCap(o, def) {
-  const key = JSON.stringify([o.kind, o.calc, o.theory, o.cOnly, o.srcPP, o.srcWS, [...o.areas].sort(), [...o.wsOff].sort(), [...o.wsLv].sort(), def]);
+  const key = JSON.stringify([o.kind, o.calc, o.theory, o.written, o.cOnly, o.srcPP, o.srcWS, [...o.areas].sort(), [...o.wsOff].sort(), [...o.wsLv].sort(), def]);
   if (!ppCapMemo.has(key)) {
     const oo = { ...o, marks: def, hw: o.kind === 'hw' }; let best = 0;
     for (let i = 0; i < 8 && best < def; i++) best = Math.max(best, (oo.hw ? buildHomework(oo) : buildPaper(oo)).total);
@@ -2235,12 +2263,12 @@ function paperWsLv(b) { paper.wsLv.has(b) ? paper.wsLv.delete(b) : paper.wsLv.ad
 function paperRandom() {
   paper.areas = new Set(PAPER_AREAS.map(a => a.k));
   if (paper.kind === 'hw' && !paper.srcPP && !paper.srcWS) paper.srcPP = paper.srcWS = true;
-  if (!paper.calc && !paper.theory) paper.calc = paper.theory = true;
+  if (!paper.calc && !paper.theory && !paper.written) paper.calc = paper.theory = paper.written = true;
   render();
   if (paper.kind === 'hw') { paper.wsOff = new Set(); paper.wsLv = new Set(['C', 'B', 'A']); }
   paperMake();
 }
-const paperOpts = p => ({ kind: p.kind, hw: p.kind === 'hw', marks: p.marks, calc: p.calc, theory: p.theory, cOnly: p.cOnly, mix: p.mix, srcPP: p.srcPP, srcWS: p.srcWS,
+const paperOpts = p => ({ kind: p.kind, hw: p.kind === 'hw', marks: p.marks, calc: p.calc, theory: p.theory, written: p.written, cOnly: p.cOnly, mix: p.mix, srcPP: p.srcPP, srcWS: p.srcWS,
   areas: new Set(PAPER_AREAS.map(a => a.k).filter(k => p.areas.has(k))), wsOff: new Set(WSHEETS.map(w => w.id).filter(k => p.wsOff.has(k))), wsLv: new Set(['C', 'B', 'A'].filter(k => p.wsLv.has(k))) });
 function paperBuildSeeded(o, seed) { const r = withSeed(seed, () => o.hw ? buildHomework(o) : buildPaper(o)); r.ref = codeMake(o, seed); r.seed = seed; return r; }
 async function paperMake(fromCode) {
@@ -2265,14 +2293,17 @@ async function paperMake(fromCode) {
 // marks for worksheet sections that do not state them (digital electronics)
 const wsM = (w, si) => w.sections[si].m || 2;
 const wsBand = lv => WS_LV[lv] <= 1 ? 'C' : WS_LV[lv] <= 3 ? 'B' : 'A';
-const wsTopics = o => new Set(PAPER_AREAS.filter(a => o.areas.has(a.k)).flatMap(a => a.calc));
-const wsArea = k => PAPER_AREAS.find(a => a.calc.includes(k));
+const wsTopics = o => new Set(PAPER_AREAS.filter(a => o.areas.has(a.k)).flatMap(a => [...a.calc, ...(a.wq || [])]));
+const wsArea = k => PAPER_AREAS.find(a => a.calc.includes(k) || (a.wq || []).includes(k));
 const tzWsList = o => { const t = wsTopics(o); return WSHEETS.filter(w => wsTopicsOf(w).some(k => t.has(k))); };
 const tzWsCands = o => tzWsList(o).filter(w => !o.wsOff.has(w.id)).flatMap(w => w.sections.map((sec, si) => ({ w, sec, si, m: wsM(w, si), rank: WS_LV[sec.lv], band: wsBand(sec.lv) }))).filter(c => tzOk(c.sec) && o.wsLv.has(c.band) && (!o.cOnly || c.band === 'C') && !(o.noSim && wsSim(c.sec)) && c.m <= Math.min(20, o.marks));
 // worksheet instructions are written for several examples; homework shows one
 const wsOne = t => String(t || '').replace(/\beach (logic diagram|logic circuit|Boolean equation|voltage divider|double-acting cylinder|gear train|network|truth table|mild steel bar|circuit|material|example|beam|frame|op-amp)\b/g, 'the $1 shown').replace(/^Each beam is/, 'The beam is').replace(/^Each beam pivots/, 'The beam pivots').replace('your solutions', 'your solution');
 // every worksheet section can be used in the Teacher Zone
 const tzOk = sec => true;
+// the instruction shown above one worksheet question: written-worksheet instructions that only describe the set are left out
+const wsIntro = (w, sec) => { const t = wsOne(sec.instr); if (!w.id.startsWith('wr-')) return t; const pl = wsPlain(t);
+  return /^(Answer|Describe, using appropriate terminology|Each question is about|Each question uses|Name each|State what each|Use each|Use the flowchart)/i.test(pl) ? '' : t.replace(/^Each (circuit|flowchart|program|cylinder|valve) (has|is|shows)/, 'The $1 $2').replace(/\beach (circuit|flowchart|program)\b/g, 'the $1'); };
 const tzSecs = w => w.sections.map((sec, i) => [sec, i]).filter(([sec]) => tzOk(sec)).map(([, i]) => i);
 const wsSim = sec => /simultaneous/i.test((sec.instr || '') + sec.head);
 const wsPlain = t => String(t || '').replace(/<su[bp]>(.*?)<\/su[bp]>/g, '$1').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
@@ -2289,7 +2320,11 @@ function buildWsHomework(o) {
     const prev = made.get(key(c)) || [];
     for (let k = 0; k < 12; k++) {
       const r = wsMake(c.sec, prev), g = wsSig(c, r), qq = qtyOf(r.ans);
-      if (!sigs.has(g) && !qq.some(q => qUsed.has(q))) { sigs.add(g); qq.forEach(q => qUsed.add(q)); prev.push(r); made.set(key(c), prev); picks.push({ ...c, r }); rem -= c.m; if (wsSim(c.sec)) sim = true; return c.m; }
+      if (!r || /could not be generated/.test(r.q)) continue;
+      // written worksheets (e.g. pneumatic circuits) give their marks in the question: "(4 marks)"
+      const mk = [...String(r.q).matchAll(/\((\d+) marks?\)/g)].map(x => +x[1]), m = r.m || (mk.length ? mk.reduce((a, b) => a + b, 0) : c.m);
+      if (m > rem) continue;
+      if (!sigs.has(g) && !qq.some(q => qUsed.has(q))) { sigs.add(g); qq.forEach(q => qUsed.add(q)); prev.push(r); made.set(key(c), prev); picks.push({ ...c, m, r }); rem -= m; if (wsSim(c.sec)) sim = true; return m; }
     }
     dead.add(key(c)); return 0;
   };
@@ -2306,7 +2341,7 @@ function buildWsHomework(o) {
   picks.sort((a, b) => a.rank - b.rank || wOrder.get(a.w.id) - wOrder.get(b.w.id) || a.si - b.si);
   const qs = picks.map(p => {
     const t = wsTopics(o), tk = wsTopicsOf(p.w).find(k => t.has(k)) || wsTopicsOf(p.w)[0];
-    return { type: 'ws', key: key(p), w: p.w, sec: p.sec, area: wsArea(tk), items: [p], intro: wsOne(p.sec.instr), parts: [{ lab: '', m: p.m, wq: p.r }], total: p.m };
+    return { type: 'ws', key: key(p), w: p.w, sec: p.sec, area: wsArea(tk), items: [p], intro: wsIntro(p.w, p.sec), parts: [{ lab: '', m: p.m, wq: p.r }], total: p.m };
   });
   return { qs, total: qs.reduce((a, q) => a + q.total, 0), qUsed };
 }
@@ -2314,6 +2349,7 @@ function buildWsHomework(o) {
 const hwSim = q => q.type === 'ws' ? wsSim(q.sec) : q.type === 'calc' && /simultaneous/i.test(q.t.title);
 const hwRank = q => q.type === 'ws' ? (WS_LV[q.sec.lv] <= 1 ? 0 : WS_LV[q.sec.lv] <= 3 ? 1 : 2)
   : q.type === 'th' ? Math.max(...q.items.map(x => thC(x.q) ? 0 : 1.5))
+  : q.type === 'wq' ? [0, 0.5, 1.5][cRank(q)]
   : [0, 0.5, 1.5][cRank(q)];
 function buildHomework(o) {
   const T = o.marks, usePP = o.srcPP && paperAvailable(o) > 0, useWS = o.srcWS && tzWsCands(o).length > 0;
@@ -2508,7 +2544,7 @@ async function pdfPaper(r) {
     if (cont) { doc.setFont('DMSans', 'bold'); doc.setFontSize(10); pdC(doc, 'acc'); doc.text(cont + '.', X, y + 3); pdC(doc, 'dim'); doc.setFont('DMSans', 'normal'); doc.text('(continued)', X + 8, y + 3); doc.setTextColor(0); y += 9; }
   };
   const areas = [...new Set(r.qs.map(q => q.area.name))].join(', ');
-  const types = [r.opts.calc && 'calculations', r.opts.theory && 'theory'].filter(Boolean).join(' and ');
+  const types = [r.opts.calc && 'calculations', r.opts.theory && 'theory', r.opts.written && r.qs.some(q => q.type === 'wq') && 'written questions'].filter(Boolean).join(', ').replace(/, ([^,]*)$/, ' and $1');
   if (r.opts.hw) {
     // homework: title block on page 1, questions start straight after it
     frame();
@@ -2560,10 +2596,16 @@ async function pdfPaper(r) {
   const marksAt = (m, yy) => pdMark(doc, m, MK, yy);
   const lines = n => ({ h: n * 8.5 + 4, draw: y0 => { pdC(doc, 'border', 'draw'); doc.setLineWidth(0.3); for (let i = 1; i <= n; i++) doc.line(X + 16, y0 + i * 8.5, X + W - 4, y0 + i * 8.5); doc.setDrawColor(0); } });
   const space = (q, p) => {
-    if (q.type === 'ws') {
+    if (q.type === 'ws' && !/ws-lines|ws-box/.test(p.wq.q)) {
       if (q.sec.sp === 'tt' || q.sec.sp === 'dia') return { h: 10, draw: () => { } };
       if (q.sec.sp === 'line') return lines(2);
       return { h: Math.min(92, 20 + p.m * 13), draw: () => { } };
+    }
+    if (q.type === 'ws' && /ws-lines|ws-box/.test(p.wq.q)) return { h: 4, draw: () => { } };
+    if (q.type === 'wq') {
+      const w = p.wp; if (/<table/i.test(w.q) && !/flowchart/i.test(w.q)) return { h: 8, draw: () => { } };
+      if (w.fig) return /flowchart/i.test(w.q) ? { h: 150, draw: y0 => { pdC(doc, 'border', 'draw'); doc.setLineWidth(0.3); doc.roundedRect(X + 16, y0 + 2, W - 20, 146, 2, 2, 'S'); doc.setDrawColor(0); } } : { h: 8, draw: () => { } };
+      return lines(Math.max(2, w.m * 2));
     }
     if (q.type === 'th') {
       const n = p.m * 3; return { h: n * 8.5 + 4, draw: y0 => { pdC(doc, 'border', 'draw'); doc.setLineWidth(0.3); for (let i = 1; i <= n; i++) doc.line(X + 16, y0 + i * 8.5, X + W - 4, y0 + i * 8.5); doc.setDrawColor(0); } };
@@ -2573,12 +2615,12 @@ async function pdfPaper(r) {
   };
   for (const q of r.qs) {
     const s = q.type === 'calc' ? q.pv.s : null, n = s && N(s);
-    const intro = q.type === 'calc' ? (q.t.intro ? q.t.intro(s, n) : '') : q.type === 'ws' ? q.intro : (q.parts.length > 1 ? 'Answer the following questions.' : '');
-    const dia = (q.type === 'calc' && q.t.diagram ? `<div class="pp-dia">${q.t.diagram(s, n)}</div>` : '') + (q.type === 'calc' && q.t.graph ? `<div class="pp-dia"><div style="font-weight:700;text-align:left;margin:6px 0">${DS_GRAPHS[q.t.graph].title.replace(' (data sheet)', '')}</div>${DS_GRAPHS[q.t.graph].draw().replace('max-width:560px', 'max-width:440px').replace('max-width:520px', 'max-width:420px')}</div>` : '');
+    const intro = q.type === 'calc' ? (q.t.intro ? q.t.intro(s, n) : '') : q.type === 'wq' ? (q.q.intro || '') : q.type === 'ws' ? q.intro : (q.parts.length > 1 ? 'Answer the following questions.' : '');
+    const dia = (q.type === 'wq' && q.q.dia ? `<div class="pp-dia">${q.q.dia}</div>` : '') + (q.type === 'calc' && q.t.diagram ? `<div class="pp-dia">${q.t.diagram(s, n)}</div>` : '') + (q.type === 'calc' && q.t.graph ? `<div class="pp-dia"><div style="font-weight:700;text-align:left;margin:6px 0">${DS_GRAPHS[q.t.graph].title.replace(' (data sheet)', '')}</div>${DS_GRAPHS[q.t.graph].draw().replace('max-width:560px', 'max-width:440px').replace('max-width:520px', 'max-width:420px')}</div>` : '');
     let first = true, lead = 0;
     const shots = [];
     for (const [i, p] of q.parts.entries()) {
-      const qt = q.type === 'th' ? thText(p.it) : q.type === 'ws' ? p.wq.q : p.p.q(s, n);
+      const qt = q.type === 'th' ? thText(p.it) : q.type === 'wq' ? p.wp.q + (p.wp.dia ? `<div class="pp-dia">${p.wp.dia}</div>` : '') : q.type === 'ws' ? p.wq.q.replace(/<span class="pn-lv">[^<]*<\/span>/g, '') : p.p.q(s, n);
       shots.push(await ppShot(st, `<div class="pp-blk"><div class="pp-n">${i === 0 && !(intro || dia) ? `<span class="pp-qn">${q.no}</span>` : ''}</div><div class="pp-l">${p.lab}</div><div class="pp-body">${qt}</div></div>`));
     }
     if (intro || dia) {
@@ -2623,6 +2665,14 @@ async function pdfMarking(r) {
       const ans = r.opts.cOnly ? (p.it.aC || p.it.a) : p.it.a;
       const g = p.m > 1 ? `Award 1 mark for each valid point, up to a maximum of ${p.m} marks.` : 'Award 1 mark for a correct response.';
       rows.push(`<tr><td class="c1">${ql}</td><td class="c2"><div class="pp-q">${thText(p.it)}</div>${ans}</td><td class="c3">${p.m}</td><td class="c4"><ul><li>${g}</li><li>Accept any other valid response.</li></ul></td></tr>`);
+    } else if (q.type === 'wq') {
+      const w = p.wp, resp = (w.a.length > 1 ? `<ul>${w.a.map(x => `<li>${x}</li>`).join('')}</ul>` : `<div>${w.a[0] || ''}</div>`) + (w.fig ? `<div class="mi-fig">${w.fig}</div>` : '');
+      const guide = w.g && w.g.length ? w.g : w.m > 1 ? [`Award 1 mark for each valid point, up to a maximum of ${w.m} marks.`] : ['Award 1 mark for a correct response.'];
+      rows.push(`<tr><td class="c1">${ql}</td><td class="c2">${resp}</td><td class="c3">${p.m}</td><td class="c4"><ul>${guide.map(g => `<li>${g}</li>`).join('')}</ul><div style="color:#64748b;font-size:11px;margin-top:4px">Source: QS ${q.q.src}</div></td></tr>`);
+    } else if (q.type === 'ws' && q.w.id.startsWith('wr-')) {
+      const x = p.wq, ans = x.ans && !/^\d+ marks?$/.test(String(x.ans).trim()) ? `<div class="pp-ans">${x.ans}</div>` : '';
+      const guide = q.sec.mg ? q.sec.mg(p.m) : p.m > 1 ? [`Award 1 mark for each valid point, up to a maximum of ${p.m} marks.`, 'Accept any equivalent correct wording.'] : ['Award 1 mark for a correct response.'];
+      rows.push(`<tr><td class="c1">${ql}</td><td class="c2">${ans}${(x.work || []).map(t => `<div>${t}</div>`).join('')}</td><td class="c3">${p.m}</td><td class="c4"><ul>${guide.map(g => `<li>${g}</li>`).join('')}</ul></td></tr>`);
     } else if (q.type === 'ws') {
       const x = p.wq, id = q.w.id;
       const guide = q.sec.mg ? q.sec.mg(p.m)
@@ -2950,7 +3000,6 @@ const PM_WQ_STEM = {
 
 // ---------- units: one source of marks, as a block of parts with an optional lead-in ----------
 function pmTpl(t, maxM) {
-  if (t.title === 'Complete the truth table for a logic diagram') return pmTT(t, maxM);
   const s = generate(t), n = N(s), ctx = {}, mis = t.parts.map(p => p.mi(s, n, ctx)), mk = t.parts.map(p => p.marks ? p.marks(s) : p.m);
   let k = t.parts.length; while (k > 0 && mk.slice(0, k).reduce((a, b) => a + b, 0) > maxM) k--;
   if (!k) return null;
@@ -2961,18 +3010,6 @@ function pmTpl(t, maxM) {
   const lead = (intro ? `<div>${intro}</div>` : '') + (dg && !ansArea ? `<div class="pp-dia">${dg}</div>` : '') + gr;
   const parts = t.parts.slice(0, k).map((p, i) => { const qh = p.q(s, n) + (ansArea && i === 0 ? `<div class="pp-dia">${dg}</div>` : ''), mi = mis[i]; return { m: mk[i], html: qh, cat, tags: pmTplTags(t, mi), lv: p.levelC ? 'C' : mk[i] >= 4 ? 'A' : '', ol: p.l, space: pmCalcSpace(qh, mk[i]), mi: { work: mi.work, ans: mi.ans && mi.ans !== '—' && !mi.hideAns ? mi.ans : '', guide: mi.guide } }; });
   return { kind: 'tpl', id: t.id, key: pmKey(t.src), src: `QS ${t.src} (new values)`, title: t.title, lead, calc: t.topic !== 'digital', tags: [...new Set(parts.flatMap(p => p.tags))], parts };
-}
-// truth tables: some rows are completed, the rest are left blank; 1 mark for each row the student completes
-function pmTT(t, maxM) {
-  const s = generate(t), { vars, gs } = ckLabelled(s), rows = dRows(vars), giv = s.given || [];
-  const k = Math.min(gs.filter(g => !giv.includes(g.lab)).length, rows.length - 1, maxM, 4); if (k < 2) return null;
-  const idx = rows.map((_, i) => i), blank = ppShuffle(idx).slice(0, k).sort((a, b) => a - b), keep = idx.filter(i => !blank.includes(i));
-  const cols = gs.map(g => ({ h: g.lab, f: e => dEval(g, e), given: giv.includes(g.lab) }));
-  const html = `Complete the truth table for this logic diagram.${ttHTML(vars, cols, rows, { blank: true, keep })}`;
-  const part = { m: k, html, cat: 'logic', tags: ['truth'], lv: 'C', ol: (t.parts[0] || {}).l || '', space: { k: 'gap', h: 10 },
-    mi: { work: [ttHTML(vars, cols.map(c => ({ h: c.h, f: c.f })), rows, { hl: blank })], ans: '', guide: ['1 mark for each correctly completed row (outlined). Every value in the row must be correct.', ...gs.filter(g => !giv.includes(g.lab)).map(g => `Column ${g.lab} = ${gateRule(g)}`)] } };
-  const intro = t.intro ? t.intro(s, N(s)) : '';
-  return { kind: 'tpl', id: t.id, key: pmKey(t.src), src: `QS ${t.src} (new circuit)`, title: t.title, lead: (intro ? `<div>${intro}</div>` : '') + `<div class="pp-dia">${t.diagram(s, N(s))}</div>`, calc: false, tags: ['truth'], parts: [part] };
 }
 function pmWq(q, maxM) {
   let k = q.parts.length; while (k > 0 && q.parts.slice(0, k).reduce((a, p) => a + p.m, 0) > maxM) k--;
@@ -3097,7 +3134,8 @@ function pmTry(o) {
   const tagOk = tags => tags.every(g => !g || (tagN[g] || 0) < (LIM[g] || 1));
   const take = u => { if (!u) return null; usedK.add(u.key); u.tags.forEach(g => tagN[g] = (tagN[g] || 0) + 1); if (u.scn) scnUsed.add(u.scn.id); return u; };
   const free = k => !usedK.has(k);
-  const tpls = cats => ppShuffle(TPL.filter(t => cats.includes(pmTplCat(t)) && free(pmKey(t.src))));
+  // truth tables are marked 1 mark per column, so tables where only some outputs are missing (one column worth several marks) are not used
+  const tpls = cats => ppShuffle(TPL.filter(t => cats.includes(pmTplCat(t)) && free(pmKey(t.src)) && !/missing outputs/.test(t.title)));
   const fits = u => u && tagOk(u.tags);
 
   // 1. marks for each area: the minimum, then the rest shared out in proportion to the room left in each range
